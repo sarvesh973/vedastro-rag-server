@@ -27,6 +27,7 @@ const { computeTransits } = require('./lib/transits');
 // cannot be used before its declaration is evaluated.
 const { createAdminCache } = require('./lib/admin-cache');
 const { buildTeaser } = require('./lib/paywall-teaser');
+const homeDaily = require('./lib/home-daily');
 const { publicPromoConfig, DEFAULTS: PROMO_DEFAULTS } =
   require('./lib/promo-config');
 // Timezone-correct birth-time handling: geo-tz maps lat/lon -> IANA
@@ -230,14 +231,18 @@ const RATE_LIMITS = {
   //   trial    = ₹199/mo  → 35 chats/mo,  2 palm/mo
   //   standard = ₹499/mo  → 100 chats/mo, 5 palm/mo
   //   premium  = ₹999/mo  → unlimited chats + unlimited palm
-  free:        { chat: 1,   palm: 0,  horoscope: 30,  chart: 10,  search: 20,  insight: 5, mulank_gen: 5 },
+  // `home_daily` is the Home screen's own read: a headline rule plus three
+  // lines per the §4 rule-order. One-ish per day is the real usage shape;
+  // the daily quotas here allow for a retry and a language switch, nothing
+  // more — abuse would mean regenerating the same cached doc.
+  free:        { chat: 1,   palm: 0,  horoscope: 30,  chart: 10,  search: 20,  insight: 5, mulank_gen: 5,  home_daily: 3 },
   // pass = ₹49/WEEK front-door: 21 chats/WEEK, 0 palm. chat resets weekly
   // (see rateLimit() — 'pass' plan uses a weekly period key).
-  pass:        { chat: 21,  palm: 0,  horoscope: 60,  chart: 60,  search: 100, insight: 30, mulank_gen: 10 },
-  trial:       { chat: 50,  palm: 2,  horoscope: 100, chart: 100, search: 200, insight: 60, mulank_gen: 20 },
-  standard:    { chat: 100, palm: 5,  horoscope: 200, chart: 150, search: 300, insight: 100, mulank_gen: 30 },
-  premium:     { chat: -1,  palm: -1, horoscope: 500, chart: 200, search: 500, insight: 200, mulank_gen: 60 },
-  anonymous:   { chat: 0,   palm: 0,  horoscope: 0,   chart: 0,   search: 0,   insight: 0, mulank_gen: 0 },
+  pass:        { chat: 21,  palm: 0,  horoscope: 60,  chart: 60,  search: 100, insight: 30, mulank_gen: 10, home_daily: 10 },
+  trial:       { chat: 50,  palm: 2,  horoscope: 100, chart: 100, search: 200, insight: 60, mulank_gen: 20, home_daily: 20 },
+  standard:    { chat: 100, palm: 5,  horoscope: 200, chart: 150, search: 300, insight: 100, mulank_gen: 30, home_daily: 30 },
+  premium:     { chat: -1,  palm: -1, horoscope: 500, chart: 200, search: 500, insight: 200, mulank_gen: 60, home_daily: 100 },
+  anonymous:   { chat: 0,   palm: 0,  horoscope: 0,   chart: 0,   search: 0,   insight: 0, mulank_gen: 0,  home_daily: 0 },
 };
 
 // Kundli-screen auto-readings have distinctive prompt openings. Recognising
@@ -3820,6 +3825,191 @@ app.post('/chat', async (req, res) => {
       const action = isKundliInsightPrompt(req.body && req.body.question) ? 'insight' : 'chat';
       await rollbackRateLimit(auth, action);
     } catch (_) {}
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+// POST /home/daily — the dynamic Home screen read.
+//
+// Returns {headline, lines[3], checkableLine, mulankToday, factsUsed[],
+// sources[], meta:{rule, facts, nextRefreshAt}} for the user's current
+// Vedic day in Asia/Kolkata. Keyed by (uid, date-ist) so opening the
+// app 5 times on the same day shows the same lines — the whole point of
+// "Yesterday we said" relies on this.
+//
+// The pipeline:
+//   1. Compute today's IST date and look up users/{uid}/daily/{date}.
+//      Hit → return cached, done.
+//   2. Compute the Moon-now facts (sidereal) via @prisri/jyotish for
+//      the current instant. Deterministic, observer-safe.
+//   3. Select the §4 rule from the facts (birth_star / full_moon /
+//      new_moon / house_8 / tara_favourable / tara_challenging).
+//   4. Build a prompt that hands the model ONLY these facts — no RAG,
+//      no stray context — and call Gemini with the JSON schema.
+//   5. Validate length limits per language (English/Hindi/Hinglish).
+//      Retry ONCE on fail. Fall back to pre-written copy on second fail.
+//   6. Save to Firestore and return.
+//
+// Rate limited to a handful per day per plan — a real user should hit
+// the cache nearly every time; the limit is an abuse cap, not a quota.
+app.post('/home/daily', async (req, res) => {
+  const auth = await verifyAuth(req, res);
+  if (!auth) return;
+  if (!await rateLimit(auth, 'home_daily', res)) return;
+
+  try {
+    const {
+      birthDate, birthTime, lat, lon,
+      birthNakshatra, birthRashi,
+      lagna, dasha, gender,
+      language: rawLang = 'english',
+      force = false,
+    } = req.body || {};
+
+    const language = ['english', 'hindi', 'hinglish'].includes(String(rawLang).toLowerCase())
+      ? String(rawLang).toLowerCase() : 'english';
+
+    if (!birthNakshatra || !birthRashi) {
+      return res.status(400).json({
+        error: 'birthNakshatra and birthRashi are required (compute them via /chart first)',
+      });
+    }
+
+    // Cache key: the user's IST calendar day. IST because the user's own
+    // sense of "today" matches India regardless of where the server
+    // machine is physically running.
+    const istDate = DateTime.now().setZone('Asia/Kolkata').toISODate();
+    const cacheRef = firestoreDb
+      ? firestoreDb.doc(`users/${auth.uid}/daily/${istDate}`)
+      : null;
+
+    if (cacheRef && !force) {
+      const cached = await cacheRef.get();
+      if (cached.exists) {
+        const d = cached.data();
+        if (d && d.language === language) {
+          return res.json({ ...d.content, meta: { ...d.meta, _cached: true } });
+        }
+      }
+    }
+
+    // Moon-now snapshot. Use the user's birth coords when available so
+    // the observer is the same across cache misses for one user; a
+    // fallback to Delhi keeps the library happy when a user hasn't
+    // saved coords yet (shouldn't happen on this endpoint, but be
+    // defensive — Moon's sidereal longitude barely moves with the
+    // observer anyway).
+    const useLat = typeof lat === 'number' ? lat : 28.6139;
+    const useLon = typeof lon === 'number' ? lon : 77.2090;
+    const observer = new Observer(useLat, useLon, 0);
+    const now = new Date();
+
+    const facts = homeDaily.computeFacts({
+      birthNakshatra, birthRashi, now, observer,
+    });
+    const rule = homeDaily.pickRule(facts);
+
+    const user = {
+      rashi: birthRashi, nakshatra: birthNakshatra,
+      lagna: lagna || null, gender: gender || null,
+      dasha: dasha || null,
+    };
+
+    // Avoid repeating lines from the last 14 IST days for this user.
+    // Cheap read — one Firestore range query, tolerated per request on
+    // cache miss.
+    let avoidRepeating = [];
+    if (firestoreDb) {
+      try {
+        const windowStart = DateTime.now().setZone('Asia/Kolkata').minus({ days: 14 }).toISODate();
+        const snap = await firestoreDb
+          .collection(`users/${auth.uid}/daily`)
+          .where(firebaseAdmin.firestore.FieldPath.documentId(), '>=', windowStart)
+          .orderBy(firebaseAdmin.firestore.FieldPath.documentId(), 'desc')
+          .limit(14)
+          .get();
+        snap.forEach(doc => {
+          const d = doc.data();
+          if (d && d.content && Array.isArray(d.content.lines)) {
+            avoidRepeating.push(...d.content.lines);
+          }
+        });
+      } catch (_) { /* best-effort; fall through without the context */ }
+    }
+
+    // Generate. Retry once on validation fail; fall through to canned
+    // fallback on second fail so the Home screen never shows an error.
+    async function generateOnce(extraNote) {
+      const prompt = homeDaily.buildPrompt({
+        facts, language, rule, user, avoidRepeating,
+      }) + (extraNote ? `\n\nRetry note: ${extraNote}` : '');
+      const raw = await generateResponse(prompt, {
+        jsonSchema: homeDaily.JSON_SCHEMA,
+        temperature: 0.4,
+        preferLite: true,
+      });
+      try {
+        const clean = raw.replace(/```json?\n?/g, '').replace(/```\n?/g, '').trim();
+        return JSON.parse(clean);
+      } catch (e) {
+        return null;
+      }
+    }
+
+    let generated = await generateOnce(null);
+    let validation = homeDaily.validateResponse(generated, language);
+    if (!validation.ok) {
+      console.warn(`[home/daily] first generation failed validation: ${validation.errors.join('; ')}`);
+      generated = await generateOnce(
+        `Previous attempt had these problems: ${validation.errors.join('; ')}. Fix them. Keep within the character limits.`,
+      );
+      validation = homeDaily.validateResponse(generated, language);
+    }
+    let fallback = false;
+    if (!validation.ok) {
+      console.warn(`[home/daily] second generation also failed; using canned fallback (rule=${rule.name}, lang=${language})`);
+      generated = homeDaily.fallbackLines(rule, language);
+      fallback = true;
+    }
+
+    const payload = {
+      ...generated,
+      sources: [], // Home headline cites nothing; only Ask Moksha cites.
+    };
+    const meta = {
+      rule: rule.name,
+      ruleNote: rule.note,
+      facts: {
+        moonSignNow: facts.moonSignNow,
+        moonNakshatraNow: facts.moonNakshatraNow,
+        moonHouseFromRashi: facts.moonHouseFromRashi,
+        tara: facts.tara,
+        illumination: facts.moonIllumination,
+        waxing: facts.waxing,
+        isFullMoon: facts.isFullMoonWindow,
+        isNewMoon: facts.isNewMoonWindow,
+      },
+      nextRefreshAt: facts.nextNakshatraAt,
+      fallback,
+    };
+
+    if (cacheRef) {
+      try {
+        await cacheRef.set({
+          language,
+          content: payload,
+          meta,
+          generatedAt: firebaseAdmin.firestore.FieldValue.serverTimestamp(),
+          dateIst: istDate,
+        });
+      } catch (e) {
+        console.warn(`[home/daily] cache write failed: ${e.message}`);
+      }
+    }
+
+    return res.json({ ...payload, meta: { ...meta, _cached: false } });
+  } catch (err) {
+    console.error('[home/daily] error:', err);
     return res.status(500).json({ error: err.message });
   }
 });
