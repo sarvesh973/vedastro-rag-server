@@ -29,6 +29,7 @@ const { createAdminCache } = require('./lib/admin-cache');
 const { buildTeaser } = require('./lib/paywall-teaser');
 const homeDaily = require('./lib/home-daily');
 const skyDaily = require('./lib/sky-daily');
+const transitAlerts = require('./lib/transit-alerts');
 const { publicPromoConfig, DEFAULTS: PROMO_DEFAULTS } =
   require('./lib/promo-config');
 // Timezone-correct birth-time handling: geo-tz maps lat/lon -> IANA
@@ -4033,6 +4034,22 @@ app.post('/home/daily', async (req, res) => {
       }
     }
 
+    // Persist the natal basics so the nightly transit-alerts job has a
+    // scannable list of users. Flagged with _isNatal so we can
+    // collectionGroup-query it. Server-only write (locked by Firestore
+    // rules to admin SDK). Cheap: one set() per home/daily call.
+    if (firestoreDb) {
+      try {
+        await firestoreDb.doc(`users/${auth.uid}/natal/profile`).set({
+          moonSign: birthRashi,
+          moonNakshatra: birthNakshatra,
+          lagna: lagna || null,
+          _isNatal: true,
+          updatedAt: firebaseAdmin.firestore.FieldValue.serverTimestamp(),
+        }, { merge: true });
+      } catch (_) { /* best-effort */ }
+    }
+
     return res.json({ ...payload, meta: { ...meta, _cached: false } });
   } catch (err) {
     console.error('[home/daily] error:', err);
@@ -6038,6 +6055,160 @@ app.post('/sky/warm', async (req, res) => {
   }
 });
 
+// ───────────────────────────────────────────────────────────────────
+// TRANSIT ALERTS — nightly job + list endpoint
+//
+// For each paid user who has used /home/daily (so we have their
+// natal basics in users/{uid}/natal/profile), diff yesterday's sky
+// row against today's and detect classical transit events worth
+// flagging — Jupiter entering a Kendra/Kona from natal Moon, Saturn
+// entering Sade Sati / Dhaiya houses, Full/New Moon in native rashi.
+// Caps at 2 alerts per user per rolling 7 days so premium doesn't
+// turn into a buzz-every-day experience.
+//
+// Not a real-time thing — writes land in users/{uid}/alerts/{date-ist}
+// once per night and the client reads them via /alerts/list.
+// ───────────────────────────────────────────────────────────────────
+
+async function readSkyRow(dateUtc) {
+  if (!firestoreDb) return null;
+  const doc = await firestoreDb.doc(`sky/${dateUtc}-utc`).get();
+  return doc.exists ? doc.data() : null;
+}
+
+async function runTransitAlertsJob({ dryRun = false } = {}) {
+  if (!firestoreDb) { console.log('[alerts] no firestore; skipping'); return { skipped: true }; }
+  const todayUtc = new Date().toISOString().slice(0, 10);
+  const yUtc = new Date(Date.now() - 24 * 3600 * 1000).toISOString().slice(0, 10);
+  const [skyToday, skyYesterday] = await Promise.all([
+    readSkyRow(todayUtc), readSkyRow(yUtc),
+  ]);
+  if (!skyToday || !skyYesterday) {
+    console.warn(`[alerts] missing sky rows (today=${!!skyToday}, yesterday=${!!skyYesterday}); skipping run`);
+    return { skipped: true, reason: 'missing sky row' };
+  }
+
+  // Natal snapshots for every user who has used /home/daily. Each
+  // doc lives at users/{uid}/natal/profile with {_isNatal: true}.
+  const natalSnap = await firestoreDb.collectionGroup('natal')
+    .where('_isNatal', '==', true)
+    .get();
+
+  const istDate = DateTime.now().setZone('Asia/Kolkata').toISODate();
+  const sevenDaysAgoIso = DateTime.now().setZone('Asia/Kolkata').minus({ days: 7 }).toISODate();
+
+  const stats = { scanned: 0, premiumUsers: 0, wrote: 0, capped: 0 };
+
+  for (const natalDoc of natalSnap.docs) {
+    stats.scanned++;
+    const natal = natalDoc.data();
+    if (!natal || !natal.moonSign) continue;
+
+    // uid is the natal doc's grandparent id: users/{uid}/natal/profile.
+    const uid = natalDoc.ref.parent.parent.id;
+
+    // Plan gate: skip if the user isn't on a paid plan. One read per
+    // natal doc; acceptable at this scale.
+    let plan = 'free';
+    try {
+      const sub = await firestoreDb.doc(`users/${uid}/subscription/current`).get();
+      if (sub.exists) {
+        const s = sub.data() || {};
+        const active = new Set(['active', 'trialing', 'cancelledPending']);
+        if (s.plan && active.has(s.state)) plan = s.plan;
+      }
+    } catch (_) {}
+    if (plan === 'free' || plan === 'anonymous') continue;
+    stats.premiumUsers++;
+
+    const candidates = transitAlerts.detectAlertsForUser({
+      natal, skyYesterday, skyToday,
+    });
+    if (candidates.length === 0) continue;
+
+    // Cooldown lookup — count alerts in the last 7 ist-days.
+    const recentSnap = await firestoreDb
+      .collection(`users/${uid}/alerts`)
+      .where(firebaseAdmin.firestore.FieldPath.documentId(), '>=', sevenDaysAgoIso)
+      .get();
+    let recentCount = 0;
+    recentSnap.forEach(d => {
+      const data = d.data();
+      if (Array.isArray(data.alerts)) recentCount += data.alerts.length;
+    });
+    const kept = transitAlerts.capForWeek(candidates, Array(recentCount).fill({}));
+    if (kept.length === 0) { stats.capped++; continue; }
+
+    if (!dryRun) {
+      await firestoreDb.doc(`users/${uid}/alerts/${istDate}`).set({
+        alerts: kept,
+        detectedForDate: istDate,
+        skyToday: todayUtc,
+        skyYesterday: yUtc,
+        writtenAt: firebaseAdmin.firestore.FieldValue.serverTimestamp(),
+      });
+    }
+    stats.wrote++;
+  }
+  console.log(`[alerts] run complete: ${JSON.stringify(stats)}`);
+  return stats;
+}
+
+// POST /alerts/run — admin trigger for the alert job (also used to
+// backfill after a bad night).
+app.post('/alerts/run', async (req, res) => {
+  if (!await requireAdmin(req, res)) return;
+  const dryRun = req.query.dryRun === 'true' || req.query.dryRun === '1';
+  try {
+    const stats = await runTransitAlertsJob({ dryRun });
+    return res.json({ ok: true, dryRun, stats });
+  } catch (err) {
+    console.error('[alerts] run failed:', err);
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+// GET /alerts/list — user-facing read. Returns the current user's
+// last 30 days of alerts, newest first.
+app.get('/alerts/list', async (req, res) => {
+  const auth = await verifyAuth(req, res);
+  if (!auth) return;
+  if (!firestoreDb) return res.json({ alerts: [] });
+  try {
+    const cutoff = DateTime.now().setZone('Asia/Kolkata').minus({ days: 30 }).toISODate();
+    const snap = await firestoreDb
+      .collection(`users/${auth.uid}/alerts`)
+      .where(firebaseAdmin.firestore.FieldPath.documentId(), '>=', cutoff)
+      .orderBy(firebaseAdmin.firestore.FieldPath.documentId(), 'desc')
+      .limit(30)
+      .get();
+    const rows = [];
+    snap.forEach(d => {
+      const data = d.data();
+      if (Array.isArray(data.alerts)) {
+        data.alerts.forEach(a => rows.push({ ...a, _date: data.detectedForDate }));
+      }
+    });
+    return res.json({ alerts: rows });
+  } catch (err) {
+    console.error('[alerts/list] error:', err);
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+function startAlertsCron() {
+  const cron = require('node-cron');
+  // 00:30 UTC daily — half an hour after the sky cron so the latest
+  // row is in place before the diff runs. Not IST because the diff
+  // is anchored to UTC day boundaries, matching the sky collection.
+  cron.schedule('30 0 * * *', () => {
+    console.log('[alerts] 00:30 UTC — running transit-alerts job');
+    runTransitAlertsJob().catch(err =>
+      console.error('[alerts] cron run failed:', err.message));
+  }, { timezone: 'UTC' });
+  console.log('[alerts] transit-alerts cron scheduled (00:30 UTC daily)');
+}
+
 function startSkyCron() {
   const cron = require('node-cron');
   // Initial warmup: 15s after boot, fill today and tomorrow if missing.
@@ -6178,6 +6349,7 @@ app.listen(PORT, () => {
   keepAlive();
   startHoroscopeCron(); // Pre-generate horoscopes for all 12 signs
   startSkyCron();       // Shared sky/{yyyy-mm-dd-utc} row per UTC day
+  startAlertsCron();    // Nightly transit-alerts fan-out to paid users
   console.log('[CRON] Horoscope pre-generation cron started (every 6 hours)');
   startMulankCron(); // Pre-warm the 9 mulank readings each morning
 });
