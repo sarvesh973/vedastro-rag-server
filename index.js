@@ -1445,8 +1445,11 @@ function calculateChart(birthDate, birthTime, lat, lon) {
         // Long-form dates for the TIMING ANSWER block. Kept separate from
         // the short en-IN strings above so nothing that already reads
         // mahadashaEnd/antardashaEnd changes shape.
+        mahadashaStartLong: currentMaha ? fmtLong(currentMaha.startTime) : '',
         mahadashaEndLong: currentMaha ? fmtLong(currentMaha.endTime) : '',
+        antardashaStartLong: currentAntar ? fmtLong(currentAntar.startTime) : '',
         antardashaEndLong: currentAntar ? fmtLong(currentAntar.endTime) : '',
+        pratyantarStartLong: currentPratyantar ? fmtLong(currentPratyantar.startTime) : '',
         pratyantarEndLong: currentPratyantar ? fmtLong(currentPratyantar.endTime) : '',
         upcoming,
         houseLords,
