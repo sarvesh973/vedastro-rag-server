@@ -28,6 +28,7 @@ const { computeTransits } = require('./lib/transits');
 const { createAdminCache } = require('./lib/admin-cache');
 const { buildTeaser } = require('./lib/paywall-teaser');
 const homeDaily = require('./lib/home-daily');
+const skyDaily = require('./lib/sky-daily');
 const { publicPromoConfig, DEFAULTS: PROMO_DEFAULTS } =
   require('./lib/promo-config');
 // Timezone-correct birth-time handling: geo-tz maps lat/lon -> IANA
@@ -3893,20 +3894,44 @@ app.post('/home/daily', async (req, res) => {
       }
     }
 
-    // Moon-now snapshot. Use the user's birth coords when available so
-    // the observer is the same across cache misses for one user; a
-    // fallback to Delhi keeps the library happy when a user hasn't
-    // saved coords yet (shouldn't happen on this endpoint, but be
-    // defensive — Moon's sidereal longitude barely moves with the
-    // observer anyway).
-    const useLat = typeof lat === 'number' ? lat : 28.6139;
-    const useLon = typeof lon === 'number' ? lon : 77.2090;
-    const observer = new Observer(useLat, useLon, 0);
+    // Moon-now snapshot. Try the shared sky/{date-utc} row first —
+    // one Firestore read vs a getKundli() call per user. Fall back to
+    // direct computation when the row isn't there (first deploy of
+    // the day, or firestore unavailable).
     const now = new Date();
-
-    const facts = homeDaily.computeFacts({
-      birthNakshatra, birthRashi, now, observer,
-    });
+    const todayUtcKey = `${now.toISOString().slice(0, 10)}-utc`;
+    let facts;
+    let skySource = 'direct-compute';
+    if (firestoreDb) {
+      try {
+        const skyDoc = await firestoreDb.doc(`sky/${todayUtcKey}`).get();
+        if (skyDoc.exists) {
+          const row = skyDoc.data();
+          const snapshot = homeDaily.snapshotFromSkyRow(row);
+          if (snapshot) {
+            // The row's ingresses tell us the next nakshatra change.
+            // Pick the first one after `now`, falling back to the
+            // day's trailing nextIngressAfter.
+            const future = (row.ingresses || [])
+              .map(i => i.at)
+              .find(at => new Date(at) > now)
+              || (row.nextIngressAfter && row.nextIngressAfter.at);
+            facts = homeDaily.factsFromSnapshot({
+              birthNakshatra, birthRashi, now, snapshot, nextIngressAt: future,
+            });
+            skySource = `sky/${todayUtcKey}`;
+          }
+        }
+      } catch (e) {
+        console.warn(`[home/daily] sky lookup failed, falling back: ${e.message}`);
+      }
+    }
+    if (!facts) {
+      const useLat = typeof lat === 'number' ? lat : 28.6139;
+      const useLon = typeof lon === 'number' ? lon : 77.2090;
+      const observer = new Observer(useLat, useLon, 0);
+      facts = homeDaily.computeFacts({ birthNakshatra, birthRashi, now, observer });
+    }
     const rule = homeDaily.pickRule(facts);
 
     const user = {
@@ -3990,6 +4015,7 @@ app.post('/home/daily', async (req, res) => {
         isNewMoon: facts.isNewMoonWindow,
       },
       nextRefreshAt: facts.nextNakshatraAt,
+      skySource,
       fallback,
     };
 
@@ -5938,6 +5964,104 @@ app.post('/horoscope/generate', async (req, res) => {
   preGenerateAllHoroscopes().catch(err => console.error('[CRON] Error:', err));
 });
 
+// ───────────────────────────────────────────────────────────────────
+// SHARED SKY — one row per UTC day in sky/{yyyy-mm-dd-utc}
+//
+// The Home-daily endpoint reads this instead of calling getKundli()
+// for every user's cache miss. Moon's sidereal longitude is
+// observer-agnostic to the precision this app cares about, so a single
+// global row answers all users' "where is the Moon now?" question.
+//
+// Written by the cron at 00:00 UTC for the day ahead, and by an
+// initial boot fill so a fresh deploy mid-day isn't missing today.
+// ───────────────────────────────────────────────────────────────────
+
+async function writeSkyForDate(dateIsoUtc, { force = false } = {}) {
+  if (!firestoreDb) return { skipped: 'no firestore' };
+  const key = `${dateIsoUtc}-utc`;
+  const ref = firestoreDb.doc(`sky/${key}`);
+  if (!force) {
+    const existing = await ref.get();
+    if (existing.exists) return { skipped: 'already present', key };
+  }
+  const row = skyDaily.computeSkyForDay(dateIsoUtc);
+  await ref.set({ ...row, _writtenAt: firebaseAdmin.firestore.FieldValue.serverTimestamp() });
+  return { written: true, key, ingresses: row.ingresses.length };
+}
+
+async function warmSkyTodayAndTomorrow() {
+  if (!firestoreDb) return;
+  const todayUtc = new Date().toISOString().slice(0, 10);
+  const tomorrowUtc = new Date(Date.now() + 24 * 3600 * 1000).toISOString().slice(0, 10);
+  for (const d of [todayUtc, tomorrowUtc]) {
+    try {
+      const r = await writeSkyForDate(d);
+      console.log(`[sky] warm ${d}: ${JSON.stringify(r)}`);
+    } catch (e) {
+      console.warn(`[sky] warm ${d} failed: ${e.message}`);
+    }
+  }
+}
+
+// GET /sky/today — read-mostly diagnostic endpoint for the shared sky.
+// Admin-only; the Home/daily endpoint uses it server-side via
+// firestoreDb directly, not via this HTTP route.
+app.get('/sky/today', async (req, res) => {
+  if (!await requireAdmin(req, res)) return;
+  if (!firestoreDb) return res.status(503).json({ error: 'firestore not configured' });
+  const todayUtc = new Date().toISOString().slice(0, 10);
+  const doc = await firestoreDb.doc(`sky/${todayUtc}-utc`).get();
+  if (!doc.exists) return res.status(404).json({ error: 'not computed yet', key: `${todayUtc}-utc` });
+  return res.json(doc.data());
+});
+
+// POST /sky/warm — admin trigger; recompute a specific date or
+// today+tomorrow if no date given. Pass ?force=true to overwrite.
+app.post('/sky/warm', async (req, res) => {
+  if (!await requireAdmin(req, res)) return;
+  const { date } = req.body || {};
+  const force = req.query.force === 'true' || req.query.force === '1';
+  try {
+    if (date) {
+      const r = await writeSkyForDate(date, { force });
+      return res.json(r);
+    }
+    const todayUtc = new Date().toISOString().slice(0, 10);
+    const tomorrowUtc = new Date(Date.now() + 24 * 3600 * 1000).toISOString().slice(0, 10);
+    const results = [];
+    for (const d of [todayUtc, tomorrowUtc]) {
+      results.push({ date: d, ...(await writeSkyForDate(d, { force })) });
+    }
+    return res.json({ results });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+function startSkyCron() {
+  const cron = require('node-cron');
+  // Initial warmup: 15s after boot, fill today and tomorrow if missing.
+  setTimeout(() => {
+    console.log('[sky] initial post-boot warm (today + tomorrow)');
+    warmSkyTodayAndTomorrow().catch(err => console.warn('[sky] warm error:', err.message));
+  }, 15000);
+
+  // 00:00 UTC every day: compute the row for TOMORROW UTC, so the
+  // moment the UTC day rolls over, the new row is already there.
+  cron.schedule('0 0 * * *', async () => {
+    const tomorrowUtc = new Date(Date.now() + 24 * 3600 * 1000).toISOString().slice(0, 10);
+    console.log(`[sky] 00:00 UTC — computing ${tomorrowUtc}`);
+    try {
+      const r = await writeSkyForDate(tomorrowUtc);
+      console.log(`[sky] wrote ${tomorrowUtc}: ${JSON.stringify(r)}`);
+    } catch (e) {
+      console.warn(`[sky] cron write failed: ${e.message}`);
+    }
+  }, { timezone: 'UTC' });
+
+  console.log('[sky] shared-sky cron scheduled (00:00 UTC daily)');
+}
+
 // Schedule: pre-generate horoscopes at 00:00 IST per period type.
 //
 // node-cron 'timezone' option pins everything to Asia/Kolkata so the
@@ -6053,6 +6177,7 @@ app.listen(PORT, () => {
   loadKnowledgeBase();
   keepAlive();
   startHoroscopeCron(); // Pre-generate horoscopes for all 12 signs
+  startSkyCron();       // Shared sky/{yyyy-mm-dd-utc} row per UTC day
   console.log('[CRON] Horoscope pre-generation cron started (every 6 hours)');
   startMulankCron(); // Pre-warm the 9 mulank readings each morning
 });
