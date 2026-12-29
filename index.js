@@ -27,6 +27,9 @@ const { computeTransits } = require('./lib/transits');
 // cannot be used before its declaration is evaluated.
 const { createAdminCache } = require('./lib/admin-cache');
 const { buildTeaser } = require('./lib/paywall-teaser');
+const homeDaily = require('./lib/home-daily');
+const skyDaily = require('./lib/sky-daily');
+const transitAlerts = require('./lib/transit-alerts');
 const { publicPromoConfig, DEFAULTS: PROMO_DEFAULTS } =
   require('./lib/promo-config');
 // Timezone-correct birth-time handling: geo-tz maps lat/lon -> IANA
@@ -230,14 +233,18 @@ const RATE_LIMITS = {
   //   trial    = ₹199/mo  → 35 chats/mo,  2 palm/mo
   //   standard = ₹499/mo  → 100 chats/mo, 5 palm/mo
   //   premium  = ₹999/mo  → unlimited chats + unlimited palm
-  free:        { chat: 1,   palm: 0,  horoscope: 30,  chart: 10,  search: 20,  insight: 5, mulank_gen: 5 },
+  // `home_daily` is the Home screen's own read: a headline rule plus three
+  // lines per the §4 rule-order. One-ish per day is the real usage shape;
+  // the daily quotas here allow for a retry and a language switch, nothing
+  // more — abuse would mean regenerating the same cached doc.
+  free:        { chat: 1,   palm: 0,  horoscope: 30,  chart: 10,  search: 20,  insight: 5, mulank_gen: 5,  home_daily: 3 },
   // pass = ₹49/WEEK front-door: 21 chats/WEEK, 0 palm. chat resets weekly
   // (see rateLimit() — 'pass' plan uses a weekly period key).
-  pass:        { chat: 21,  palm: 0,  horoscope: 60,  chart: 60,  search: 100, insight: 30, mulank_gen: 10 },
-  trial:       { chat: 50,  palm: 2,  horoscope: 100, chart: 100, search: 200, insight: 60, mulank_gen: 20 },
-  standard:    { chat: 100, palm: 5,  horoscope: 200, chart: 150, search: 300, insight: 100, mulank_gen: 30 },
-  premium:     { chat: -1,  palm: -1, horoscope: 500, chart: 200, search: 500, insight: 200, mulank_gen: 60 },
-  anonymous:   { chat: 0,   palm: 0,  horoscope: 0,   chart: 0,   search: 0,   insight: 0, mulank_gen: 0 },
+  pass:        { chat: 21,  palm: 0,  horoscope: 60,  chart: 60,  search: 100, insight: 30, mulank_gen: 10, home_daily: 10 },
+  trial:       { chat: 50,  palm: 2,  horoscope: 100, chart: 100, search: 200, insight: 60, mulank_gen: 20, home_daily: 20 },
+  standard:    { chat: 100, palm: 5,  horoscope: 200, chart: 150, search: 300, insight: 100, mulank_gen: 30, home_daily: 30 },
+  premium:     { chat: -1,  palm: -1, horoscope: 500, chart: 200, search: 500, insight: 200, mulank_gen: 60, home_daily: 100 },
+  anonymous:   { chat: 0,   palm: 0,  horoscope: 0,   chart: 0,   search: 0,   insight: 0, mulank_gen: 0,  home_daily: 0 },
 };
 
 // Kundli-screen auto-readings have distinctive prompt openings. Recognising
@@ -1438,8 +1445,11 @@ function calculateChart(birthDate, birthTime, lat, lon) {
         // Long-form dates for the TIMING ANSWER block. Kept separate from
         // the short en-IN strings above so nothing that already reads
         // mahadashaEnd/antardashaEnd changes shape.
+        mahadashaStartLong: currentMaha ? fmtLong(currentMaha.startTime) : '',
         mahadashaEndLong: currentMaha ? fmtLong(currentMaha.endTime) : '',
+        antardashaStartLong: currentAntar ? fmtLong(currentAntar.startTime) : '',
         antardashaEndLong: currentAntar ? fmtLong(currentAntar.endTime) : '',
+        pratyantarStartLong: currentPratyantar ? fmtLong(currentPratyantar.startTime) : '',
         pratyantarEndLong: currentPratyantar ? fmtLong(currentPratyantar.endTime) : '',
         upcoming,
         houseLords,
@@ -3824,6 +3834,240 @@ app.post('/chat', async (req, res) => {
   }
 });
 
+// POST /home/daily — the dynamic Home screen read.
+//
+// Returns {headline, lines[3], checkableLine, mulankToday, factsUsed[],
+// sources[], meta:{rule, facts, nextRefreshAt}} for the user's current
+// Vedic day in Asia/Kolkata. Keyed by (uid, date-ist) so opening the
+// app 5 times on the same day shows the same lines — the whole point of
+// "Yesterday we said" relies on this.
+//
+// The pipeline:
+//   1. Compute today's IST date and look up users/{uid}/daily/{date}.
+//      Hit → return cached, done.
+//   2. Compute the Moon-now facts (sidereal) via @prisri/jyotish for
+//      the current instant. Deterministic, observer-safe.
+//   3. Select the §4 rule from the facts (birth_star / full_moon /
+//      new_moon / house_8 / tara_favourable / tara_challenging).
+//   4. Build a prompt that hands the model ONLY these facts — no RAG,
+//      no stray context — and call Gemini with the JSON schema.
+//   5. Validate length limits per language (English/Hindi/Hinglish).
+//      Retry ONCE on fail. Fall back to pre-written copy on second fail.
+//   6. Save to Firestore and return.
+//
+// Rate limited to a handful per day per plan — a real user should hit
+// the cache nearly every time; the limit is an abuse cap, not a quota.
+app.post('/home/daily', async (req, res) => {
+  const auth = await verifyAuth(req, res);
+  if (!auth) return;
+
+  try {
+    const {
+      birthDate, birthTime, lat, lon,
+      birthNakshatra, birthRashi,
+      lagna, dasha, gender,
+      language: rawLang = 'english',
+      force = false,
+    } = req.body || {};
+
+    const language = ['english', 'hindi', 'hinglish'].includes(String(rawLang).toLowerCase())
+      ? String(rawLang).toLowerCase() : 'english';
+
+    if (!birthNakshatra || !birthRashi) {
+      return res.status(400).json({
+        error: 'birthNakshatra and birthRashi are required (compute them via /chart first)',
+      });
+    }
+
+    // Cache key: the user's IST calendar day. IST because the user's own
+    // sense of "today" matches India regardless of where the server
+    // machine is physically running.
+    const istDate = DateTime.now().setZone('Asia/Kolkata').toISODate();
+    const cacheRef = firestoreDb
+      ? firestoreDb.doc(`users/${auth.uid}/daily/${istDate}`)
+      : null;
+
+    // Cache FIRST, rate-limit SECOND. Previously the rate limiter ran
+    // before the cache check, so the free tier's 3/day budget was
+    // consumed by every Home open — a 4th launch today returned 429
+    // even though the cached payload for today was ready to serve.
+    // Only reads that actually call the engine should count against
+    // the budget.
+    if (cacheRef && !force) {
+      const cached = await cacheRef.get();
+      if (cached.exists) {
+        const d = cached.data();
+        if (d && d.language === language) {
+          return res.json({ ...d.content, meta: { ...d.meta, _cached: true } });
+        }
+      }
+    }
+
+    // Cache miss — now it's worth counting against the rate limit.
+    if (!await rateLimit(auth, 'home_daily', res)) return;
+
+    // Moon-now snapshot. Try the shared sky/{date-utc} row first —
+    // one Firestore read vs a getKundli() call per user. Fall back to
+    // direct computation when the row isn't there (first deploy of
+    // the day, or firestore unavailable).
+    const now = new Date();
+    const todayUtcKey = `${now.toISOString().slice(0, 10)}-utc`;
+    let facts;
+    let skySource = 'direct-compute';
+    if (firestoreDb) {
+      try {
+        const skyDoc = await firestoreDb.doc(`sky/${todayUtcKey}`).get();
+        if (skyDoc.exists) {
+          const row = skyDoc.data();
+          const snapshot = homeDaily.snapshotFromSkyRow(row);
+          if (snapshot) {
+            // The row's ingresses tell us the next nakshatra change.
+            // Pick the first one after `now`, falling back to the
+            // day's trailing nextIngressAfter.
+            const future = (row.ingresses || [])
+              .map(i => i.at)
+              .find(at => new Date(at) > now)
+              || (row.nextIngressAfter && row.nextIngressAfter.at);
+            facts = homeDaily.factsFromSnapshot({
+              birthNakshatra, birthRashi, now, snapshot, nextIngressAt: future,
+            });
+            skySource = `sky/${todayUtcKey}`;
+          }
+        }
+      } catch (e) {
+        console.warn(`[home/daily] sky lookup failed, falling back: ${e.message}`);
+      }
+    }
+    if (!facts) {
+      const useLat = typeof lat === 'number' ? lat : 28.6139;
+      const useLon = typeof lon === 'number' ? lon : 77.2090;
+      const observer = new Observer(useLat, useLon, 0);
+      facts = homeDaily.computeFacts({ birthNakshatra, birthRashi, now, observer });
+    }
+    const rule = homeDaily.pickRule(facts);
+
+    const user = {
+      rashi: birthRashi, nakshatra: birthNakshatra,
+      lagna: lagna || null, gender: gender || null,
+      dasha: dasha || null,
+    };
+
+    // Avoid repeating lines from the last 14 IST days for this user.
+    // Cheap read — one Firestore range query, tolerated per request on
+    // cache miss.
+    let avoidRepeating = [];
+    if (firestoreDb) {
+      try {
+        const windowStart = DateTime.now().setZone('Asia/Kolkata').minus({ days: 14 }).toISODate();
+        const snap = await firestoreDb
+          .collection(`users/${auth.uid}/daily`)
+          .where(firebaseAdmin.firestore.FieldPath.documentId(), '>=', windowStart)
+          .orderBy(firebaseAdmin.firestore.FieldPath.documentId(), 'desc')
+          .limit(14)
+          .get();
+        snap.forEach(doc => {
+          const d = doc.data();
+          if (d && d.content && Array.isArray(d.content.lines)) {
+            avoidRepeating.push(...d.content.lines);
+          }
+        });
+      } catch (_) { /* best-effort; fall through without the context */ }
+    }
+
+    // Generate. Retry once on validation fail; fall through to canned
+    // fallback on second fail so the Home screen never shows an error.
+    async function generateOnce(extraNote) {
+      const prompt = homeDaily.buildPrompt({
+        facts, language, rule, user, avoidRepeating,
+      }) + (extraNote ? `\n\nRetry note: ${extraNote}` : '');
+      const raw = await generateResponse(prompt, {
+        jsonSchema: homeDaily.JSON_SCHEMA,
+        temperature: 0.4,
+        preferLite: true,
+      });
+      try {
+        const clean = raw.replace(/```json?\n?/g, '').replace(/```\n?/g, '').trim();
+        return JSON.parse(clean);
+      } catch (e) {
+        return null;
+      }
+    }
+
+    let generated = await generateOnce(null);
+    let validation = homeDaily.validateResponse(generated, language);
+    if (!validation.ok) {
+      console.warn(`[home/daily] first generation failed validation: ${validation.errors.join('; ')}`);
+      generated = await generateOnce(
+        `Previous attempt had these problems: ${validation.errors.join('; ')}. Fix them. Keep within the character limits.`,
+      );
+      validation = homeDaily.validateResponse(generated, language);
+    }
+    let fallback = false;
+    if (!validation.ok) {
+      console.warn(`[home/daily] second generation also failed; using canned fallback (rule=${rule.name}, lang=${language})`);
+      generated = homeDaily.fallbackLines(rule, language);
+      fallback = true;
+    }
+
+    const payload = {
+      ...generated,
+      sources: [], // Home headline cites nothing; only Ask Moksha cites.
+    };
+    const meta = {
+      rule: rule.name,
+      ruleNote: rule.note,
+      facts: {
+        moonSignNow: facts.moonSignNow,
+        moonNakshatraNow: facts.moonNakshatraNow,
+        moonHouseFromRashi: facts.moonHouseFromRashi,
+        tara: facts.tara,
+        illumination: facts.moonIllumination,
+        waxing: facts.waxing,
+        isFullMoon: facts.isFullMoonWindow,
+        isNewMoon: facts.isNewMoonWindow,
+      },
+      nextRefreshAt: facts.nextNakshatraAt,
+      skySource,
+      fallback,
+    };
+
+    if (cacheRef) {
+      try {
+        await cacheRef.set({
+          language,
+          content: payload,
+          meta,
+          generatedAt: firebaseAdmin.firestore.FieldValue.serverTimestamp(),
+          dateIst: istDate,
+        });
+      } catch (e) {
+        console.warn(`[home/daily] cache write failed: ${e.message}`);
+      }
+    }
+
+    // Persist the natal basics so the nightly transit-alerts job has a
+    // scannable list of users. Flagged with _isNatal so we can
+    // collectionGroup-query it. Server-only write (locked by Firestore
+    // rules to admin SDK). Cheap: one set() per home/daily call.
+    if (firestoreDb) {
+      try {
+        await firestoreDb.doc(`users/${auth.uid}/natal/profile`).set({
+          moonSign: birthRashi,
+          moonNakshatra: birthNakshatra,
+          lagna: lagna || null,
+          _isNatal: true,
+          updatedAt: firebaseAdmin.firestore.FieldValue.serverTimestamp(),
+        }, { merge: true });
+      } catch (_) { /* best-effort */ }
+    }
+
+    return res.json({ ...payload, meta: { ...meta, _cached: false } });
+  } catch (err) {
+    console.error('[home/daily] error:', err);
+    return res.status(500).json({ error: err.message });
+  }
+});
+
 // POST /horoscope
 app.post('/horoscope', async (req, res) => {
   const auth = await verifyAuth(req, res);
@@ -5748,6 +5992,258 @@ app.post('/horoscope/generate', async (req, res) => {
   preGenerateAllHoroscopes().catch(err => console.error('[CRON] Error:', err));
 });
 
+// ───────────────────────────────────────────────────────────────────
+// SHARED SKY — one row per UTC day in sky/{yyyy-mm-dd-utc}
+//
+// The Home-daily endpoint reads this instead of calling getKundli()
+// for every user's cache miss. Moon's sidereal longitude is
+// observer-agnostic to the precision this app cares about, so a single
+// global row answers all users' "where is the Moon now?" question.
+//
+// Written by the cron at 00:00 UTC for the day ahead, and by an
+// initial boot fill so a fresh deploy mid-day isn't missing today.
+// ───────────────────────────────────────────────────────────────────
+
+async function writeSkyForDate(dateIsoUtc, { force = false } = {}) {
+  if (!firestoreDb) return { skipped: 'no firestore' };
+  const key = `${dateIsoUtc}-utc`;
+  const ref = firestoreDb.doc(`sky/${key}`);
+  if (!force) {
+    const existing = await ref.get();
+    if (existing.exists) return { skipped: 'already present', key };
+  }
+  const row = skyDaily.computeSkyForDay(dateIsoUtc);
+  await ref.set({ ...row, _writtenAt: firebaseAdmin.firestore.FieldValue.serverTimestamp() });
+  return { written: true, key, ingresses: row.ingresses.length };
+}
+
+async function warmSkyTodayAndTomorrow() {
+  if (!firestoreDb) return;
+  const todayUtc = new Date().toISOString().slice(0, 10);
+  const tomorrowUtc = new Date(Date.now() + 24 * 3600 * 1000).toISOString().slice(0, 10);
+  for (const d of [todayUtc, tomorrowUtc]) {
+    try {
+      const r = await writeSkyForDate(d);
+      console.log(`[sky] warm ${d}: ${JSON.stringify(r)}`);
+    } catch (e) {
+      console.warn(`[sky] warm ${d} failed: ${e.message}`);
+    }
+  }
+}
+
+// GET /sky/today — read-mostly diagnostic endpoint for the shared sky.
+// Admin-only; the Home/daily endpoint uses it server-side via
+// firestoreDb directly, not via this HTTP route.
+app.get('/sky/today', async (req, res) => {
+  if (!await requireAdmin(req, res)) return;
+  if (!firestoreDb) return res.status(503).json({ error: 'firestore not configured' });
+  const todayUtc = new Date().toISOString().slice(0, 10);
+  const doc = await firestoreDb.doc(`sky/${todayUtc}-utc`).get();
+  if (!doc.exists) return res.status(404).json({ error: 'not computed yet', key: `${todayUtc}-utc` });
+  return res.json(doc.data());
+});
+
+// POST /sky/warm — admin trigger; recompute a specific date or
+// today+tomorrow if no date given. Pass ?force=true to overwrite.
+app.post('/sky/warm', async (req, res) => {
+  if (!await requireAdmin(req, res)) return;
+  const { date } = req.body || {};
+  const force = req.query.force === 'true' || req.query.force === '1';
+  try {
+    if (date) {
+      const r = await writeSkyForDate(date, { force });
+      return res.json(r);
+    }
+    const todayUtc = new Date().toISOString().slice(0, 10);
+    const tomorrowUtc = new Date(Date.now() + 24 * 3600 * 1000).toISOString().slice(0, 10);
+    const results = [];
+    for (const d of [todayUtc, tomorrowUtc]) {
+      results.push({ date: d, ...(await writeSkyForDate(d, { force })) });
+    }
+    return res.json({ results });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+// ───────────────────────────────────────────────────────────────────
+// TRANSIT ALERTS — nightly job + list endpoint
+//
+// For each paid user who has used /home/daily (so we have their
+// natal basics in users/{uid}/natal/profile), diff yesterday's sky
+// row against today's and detect classical transit events worth
+// flagging — Jupiter entering a Kendra/Kona from natal Moon, Saturn
+// entering Sade Sati / Dhaiya houses, Full/New Moon in native rashi.
+// Caps at 2 alerts per user per rolling 7 days so premium doesn't
+// turn into a buzz-every-day experience.
+//
+// Not a real-time thing — writes land in users/{uid}/alerts/{date-ist}
+// once per night and the client reads them via /alerts/list.
+// ───────────────────────────────────────────────────────────────────
+
+async function readSkyRow(dateUtc) {
+  if (!firestoreDb) return null;
+  const doc = await firestoreDb.doc(`sky/${dateUtc}-utc`).get();
+  return doc.exists ? doc.data() : null;
+}
+
+async function runTransitAlertsJob({ dryRun = false } = {}) {
+  if (!firestoreDb) { console.log('[alerts] no firestore; skipping'); return { skipped: true }; }
+  const todayUtc = new Date().toISOString().slice(0, 10);
+  const yUtc = new Date(Date.now() - 24 * 3600 * 1000).toISOString().slice(0, 10);
+  const [skyToday, skyYesterday] = await Promise.all([
+    readSkyRow(todayUtc), readSkyRow(yUtc),
+  ]);
+  if (!skyToday || !skyYesterday) {
+    console.warn(`[alerts] missing sky rows (today=${!!skyToday}, yesterday=${!!skyYesterday}); skipping run`);
+    return { skipped: true, reason: 'missing sky row' };
+  }
+
+  // Natal snapshots for every user who has used /home/daily. Each
+  // doc lives at users/{uid}/natal/profile with {_isNatal: true}.
+  const natalSnap = await firestoreDb.collectionGroup('natal')
+    .where('_isNatal', '==', true)
+    .get();
+
+  const istDate = DateTime.now().setZone('Asia/Kolkata').toISODate();
+  const sevenDaysAgoIso = DateTime.now().setZone('Asia/Kolkata').minus({ days: 7 }).toISODate();
+
+  const stats = { scanned: 0, premiumUsers: 0, wrote: 0, capped: 0 };
+
+  for (const natalDoc of natalSnap.docs) {
+    stats.scanned++;
+    const natal = natalDoc.data();
+    if (!natal || !natal.moonSign) continue;
+
+    // uid is the natal doc's grandparent id: users/{uid}/natal/profile.
+    const uid = natalDoc.ref.parent.parent.id;
+
+    // Plan gate: skip if the user isn't on a paid plan. One read per
+    // natal doc; acceptable at this scale.
+    let plan = 'free';
+    try {
+      const sub = await firestoreDb.doc(`users/${uid}/subscription/current`).get();
+      if (sub.exists) {
+        const s = sub.data() || {};
+        const active = new Set(['active', 'trialing', 'cancelledPending']);
+        if (s.plan && active.has(s.state)) plan = s.plan;
+      }
+    } catch (_) {}
+    if (plan === 'free' || plan === 'anonymous') continue;
+    stats.premiumUsers++;
+
+    const candidates = transitAlerts.detectAlertsForUser({
+      natal, skyYesterday, skyToday,
+    });
+    if (candidates.length === 0) continue;
+
+    // Cooldown lookup — count alerts in the last 7 ist-days.
+    const recentSnap = await firestoreDb
+      .collection(`users/${uid}/alerts`)
+      .where(firebaseAdmin.firestore.FieldPath.documentId(), '>=', sevenDaysAgoIso)
+      .get();
+    let recentCount = 0;
+    recentSnap.forEach(d => {
+      const data = d.data();
+      if (Array.isArray(data.alerts)) recentCount += data.alerts.length;
+    });
+    const kept = transitAlerts.capForWeek(candidates, Array(recentCount).fill({}));
+    if (kept.length === 0) { stats.capped++; continue; }
+
+    if (!dryRun) {
+      await firestoreDb.doc(`users/${uid}/alerts/${istDate}`).set({
+        alerts: kept,
+        detectedForDate: istDate,
+        skyToday: todayUtc,
+        skyYesterday: yUtc,
+        writtenAt: firebaseAdmin.firestore.FieldValue.serverTimestamp(),
+      });
+    }
+    stats.wrote++;
+  }
+  console.log(`[alerts] run complete: ${JSON.stringify(stats)}`);
+  return stats;
+}
+
+// POST /alerts/run — admin trigger for the alert job (also used to
+// backfill after a bad night).
+app.post('/alerts/run', async (req, res) => {
+  if (!await requireAdmin(req, res)) return;
+  const dryRun = req.query.dryRun === 'true' || req.query.dryRun === '1';
+  try {
+    const stats = await runTransitAlertsJob({ dryRun });
+    return res.json({ ok: true, dryRun, stats });
+  } catch (err) {
+    console.error('[alerts] run failed:', err);
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+// GET /alerts/list — user-facing read. Returns the current user's
+// last 30 days of alerts, newest first.
+app.get('/alerts/list', async (req, res) => {
+  const auth = await verifyAuth(req, res);
+  if (!auth) return;
+  if (!firestoreDb) return res.json({ alerts: [] });
+  try {
+    const cutoff = DateTime.now().setZone('Asia/Kolkata').minus({ days: 30 }).toISODate();
+    const snap = await firestoreDb
+      .collection(`users/${auth.uid}/alerts`)
+      .where(firebaseAdmin.firestore.FieldPath.documentId(), '>=', cutoff)
+      .orderBy(firebaseAdmin.firestore.FieldPath.documentId(), 'desc')
+      .limit(30)
+      .get();
+    const rows = [];
+    snap.forEach(d => {
+      const data = d.data();
+      if (Array.isArray(data.alerts)) {
+        data.alerts.forEach(a => rows.push({ ...a, _date: data.detectedForDate }));
+      }
+    });
+    return res.json({ alerts: rows });
+  } catch (err) {
+    console.error('[alerts/list] error:', err);
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+function startAlertsCron() {
+  const cron = require('node-cron');
+  // 00:30 UTC daily — half an hour after the sky cron so the latest
+  // row is in place before the diff runs. Not IST because the diff
+  // is anchored to UTC day boundaries, matching the sky collection.
+  cron.schedule('30 0 * * *', () => {
+    console.log('[alerts] 00:30 UTC — running transit-alerts job');
+    runTransitAlertsJob().catch(err =>
+      console.error('[alerts] cron run failed:', err.message));
+  }, { timezone: 'UTC' });
+  console.log('[alerts] transit-alerts cron scheduled (00:30 UTC daily)');
+}
+
+function startSkyCron() {
+  const cron = require('node-cron');
+  // Initial warmup: 15s after boot, fill today and tomorrow if missing.
+  setTimeout(() => {
+    console.log('[sky] initial post-boot warm (today + tomorrow)');
+    warmSkyTodayAndTomorrow().catch(err => console.warn('[sky] warm error:', err.message));
+  }, 15000);
+
+  // 00:00 UTC every day: compute the row for TOMORROW UTC, so the
+  // moment the UTC day rolls over, the new row is already there.
+  cron.schedule('0 0 * * *', async () => {
+    const tomorrowUtc = new Date(Date.now() + 24 * 3600 * 1000).toISOString().slice(0, 10);
+    console.log(`[sky] 00:00 UTC — computing ${tomorrowUtc}`);
+    try {
+      const r = await writeSkyForDate(tomorrowUtc);
+      console.log(`[sky] wrote ${tomorrowUtc}: ${JSON.stringify(r)}`);
+    } catch (e) {
+      console.warn(`[sky] cron write failed: ${e.message}`);
+    }
+  }, { timezone: 'UTC' });
+
+  console.log('[sky] shared-sky cron scheduled (00:00 UTC daily)');
+}
+
 // Schedule: pre-generate horoscopes at 00:00 IST per period type.
 //
 // node-cron 'timezone' option pins everything to Asia/Kolkata so the
@@ -5863,6 +6359,8 @@ app.listen(PORT, () => {
   loadKnowledgeBase();
   keepAlive();
   startHoroscopeCron(); // Pre-generate horoscopes for all 12 signs
+  startSkyCron();       // Shared sky/{yyyy-mm-dd-utc} row per UTC day
+  startAlertsCron();    // Nightly transit-alerts fan-out to paid users
   console.log('[CRON] Horoscope pre-generation cron started (every 6 hours)');
   startMulankCron(); // Pre-warm the 9 mulank readings each morning
 });
