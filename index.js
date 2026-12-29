@@ -3860,7 +3860,6 @@ app.post('/chat', async (req, res) => {
 app.post('/home/daily', async (req, res) => {
   const auth = await verifyAuth(req, res);
   if (!auth) return;
-  if (!await rateLimit(auth, 'home_daily', res)) return;
 
   try {
     const {
@@ -3888,6 +3887,12 @@ app.post('/home/daily', async (req, res) => {
       ? firestoreDb.doc(`users/${auth.uid}/daily/${istDate}`)
       : null;
 
+    // Cache FIRST, rate-limit SECOND. Previously the rate limiter ran
+    // before the cache check, so the free tier's 3/day budget was
+    // consumed by every Home open — a 4th launch today returned 429
+    // even though the cached payload for today was ready to serve.
+    // Only reads that actually call the engine should count against
+    // the budget.
     if (cacheRef && !force) {
       const cached = await cacheRef.get();
       if (cached.exists) {
@@ -3897,6 +3902,9 @@ app.post('/home/daily', async (req, res) => {
         }
       }
     }
+
+    // Cache miss — now it's worth counting against the rate limit.
+    if (!await rateLimit(auth, 'home_daily', res)) return;
 
     // Moon-now snapshot. Try the shared sky/{date-utc} row first —
     // one Firestore read vs a getKundli() call per user. Fall back to
